@@ -1,68 +1,55 @@
 # LLM-XAI Next
 
-LLM-XAI Next là repository nghiên cứu và triển khai một pipeline giải thích dự đoán rủi ro tín dụng bằng sự kết hợp giữa:
+Repository nghiên cứu và vận hành pipeline giải thích dự đoán rủi ro tín dụng kết hợp **Machine Learning**, **Explainable AI (SHAP)**, **Large Language Models** và **claim-level evaluation**, đi kèm:
 
-- Machine Learning;
-- Explainable AI;
-- Large Language Models;
-- claim-level evaluation;
-- ứng dụng web phục vụ trình diễn và phân tích kết quả.
+- **Multi-dataset replication** trên hai bộ dữ liệu: **Home Credit Default Risk** và **Freddie Mac SFLLD 2024**;
+- **Analytical Dashboards (Dash / Plotly)** để xem, kiểm chứng và xuất kết quả nghiên cứu đã certify;
+- **ResearchOps Platform** (FastAPI, Prefect, MLflow, MinIO, Redis, PostgreSQL, Alembic) để quản lý run, artifact, gate, approval và release;
+- **Next.js Ops Portal** (`src/`) đóng vai trò giao diện quản trị cho ResearchOps control plane.
 
-Bài toán thực nghiệm sử dụng dữ liệu **Home Credit Default Risk**. Hệ thống bắt đầu từ dữ liệu khách hàng, xây dựng mô hình dự đoán, tạo bằng chứng XAI, sinh lời giải thích bằng LLM, sau đó phân rã và kiểm tra từng phát biểu trước khi tổng hợp metric và lựa chọn cấu hình phù hợp.
+## Nguyên tắc thiết kế
 
-Repository được refactor theo các nguyên tắc chính:
-
-1. Mỗi giai đoạn nghiên cứu có input, output và contract rõ ràng.
-2. Python và TypeScript giao tiếp qua artifact, không phụ thuộc implementation của nhau.
-3. Mọi kết quả phải truy ngược được về dữ liệu, cấu hình và producer đã tạo ra nó.
-4. Stage đắt tiền hoặc sử dụng provider không được tự động kích hoạt.
-5. Ứng dụng Next.js chỉ đọc kết quả nghiên cứu đã hoàn tất, không chứa research logic.
-6. Source hiện hành và source lịch sử được tách biệt rõ ràng.
-7. Artifact chính thức không được chỉnh sửa thủ công hoặc ghi đè ngoài ý muốn.
+1. Mỗi stage nghiên cứu có input, output và contract rõ ràng.
+2. Python và TypeScript giao tiếp qua artifact/JSON schema, không import implementation của nhau.
+3. Mọi kết quả truy ngược được về dữ liệu nguồn, cấu hình và producer qua manifest/SHA-256.
+4. Stage tốn chi phí (huấn luyện lại, gọi LLM API, GPU batch, deployment) không tự động chạy.
+5. Không chỉnh sửa thủ công các artifact/release đã được certify; thay đổi phải chạy qua producer tương ứng.
 
 ---
 
 ## 1. Kiến trúc tổng thể
 
-```text
-Home Credit data
-        ↓
-Feature engineering và preprocessing
-        ↓
-Machine Learning prediction
-        ↓
-SHAP / Explainable AI
-        ↓
-Explanation IR
-        ↓
-Evidence packages S0–S5
-        ↓
-LLM generation
-        ↓
-Canonical generation index
-        ↓
-Contract validation
-        ↓
-Atomic claim extraction
-        ↓
-Claim finalization
-        ↓
-Claim validation và semantic evaluation
-        ↓
-Generation-level metrics
-        ↓
-Model và evidence selection
-        ↓
-Next.js demo
-```
-
-Pipeline được chia thành bốn lớp chính:
+Repository gồm **4 lớp tách biệt**:
 
 ```text
-Data và Machine Learning
-→ Evidence và Explainable AI
-→ LLM generation và claim evaluation
-→ Application và visualization
+[1] Research Pipeline (Python + TypeScript)
+    Datasets (Home Credit, Freddie Mac SFLLD 2024)
+      → Audit / Feature engineering / Split / Preprocessing
+      → ML training & evaluation (LR, RF, HistGB)
+      → SHAP (TreeExplainer / PermutationExplainer) & XAI quality
+      → Explanation IR → Evidence Packages (S0–S5)
+      → LLM generation (template / DeepSeek API / vLLM)
+      → Canonicalization → Contract validation
+      → Atomic claim extraction → Finalization
+      → Claim validation (5 statuses) → Replication / Diagnostics / Stats / Robustness
+      → Visualization data (v2 / v3) & Release bundles
+
+[2] Analytical Dashboards (research/python/dashboard/)
+    Dash 4.4 + Plotly 6.9
+      → app.py    (:8050) — Thesis dashboard v1
+      → app_v3.py (:8051) — Multi-dataset dashboard v3 (7 pages + export + release guard)
+
+[3] ResearchOps Platform (research/python/researchops/ + infra/researchops/)
+    FastAPI control plane (9 routers)
+      ├── PostgreSQL 16 + Alembic (8 migrations)
+      ├── Prefect 3.7.8 (15 manual-only deployments) + Redis 7.4
+      ├── MLflow 3.14.0 (tracking + model registry)
+      └── MinIO (S3-compatible artifact storage)
+
+[4] Ops Web Portal (src/)
+    Next.js 16 + React 19 + Ant Design 6 + TanStack Query v5
+      → `/` redirects to `/ops`
+      → BFF proxy `/api/researchops/[...path]` → FastAPI control plane
 ```
 
 ---
@@ -70,967 +57,299 @@ Data và Machine Learning
 ## 2. Cấu trúc repository
 
 ```text
-src/                 Next.js và các adapter chỉ đọc artifact nghiên cứu
-research/python/         Python: dữ liệu, model, SHAP, IR và evidence S0–S5
-research/ts/        TypeScript: generation, canonicalization, contract và claims
-contracts/           Artifact contracts giữa Python và TypeScript
-config/research/     Policy, prompt và cấu hình được version hóa
-tests/research/      Regression tests của active pipeline
-infra/aws-batch/     Hạ tầng batch có provenance, không tự động triển khai
-data/                Dữ liệu, manifest và report
-artifacts/           Artifact chính thức hoặc snapshot nghiên cứu
-docs/                Kiến trúc, quyết định thiết kế và báo cáo
-legacy/              Source lịch sử, không thuộc active import graph
-```
-
-### `src/`
-
-Chứa ứng dụng Next.js và các adapter dùng để đọc artifact nghiên cứu.
-
-`src/` chịu trách nhiệm:
-
-- hiển thị prediction;
-- hiển thị bằng chứng XAI;
-- hiển thị lời giải thích của LLM;
-- hiển thị metric và trạng thái validation;
-- phục vụ giao diện demo.
-
-`src/` không thực hiện:
-
-- feature engineering;
-- huấn luyện model;
-- tính SHAP;
-- gọi LLM;
-- claim extraction;
-- claim validation;
-- model selection.
-
-Ứng dụng chỉ đọc artifact đã được tạo và kiểm tra bởi pipeline nghiên cứu.
-
----
-
-### `research/python/`
-
-Chứa pipeline Python từ dữ liệu thô đến Evidence Package.
-
-Luồng chính:
-
-```text
-Data audit
-→ feature engineering
-→ matrix construction
-→ split
-→ preprocessing
-→ model training
-→ model evaluation
-→ XAI
-→ Explanation IR
-→ evidence construction
-```
-
-Python chịu trách nhiệm:
-
-- đọc và kiểm tra dữ liệu Home Credit;
-- xây dựng đặc trưng;
-- tạo train, validation và test split;
-- huấn luyện và đánh giá model;
-- sinh prediction probability;
-- tính SHAP và XAI metadata;
-- xây dựng Explanation IR;
-- tạo Evidence Package S0–S5.
-
-Điểm kết thúc của pipeline Python là artifact có contract rõ ràng để TypeScript sử dụng.
-
----
-
-### `research/ts/`
-
-Chứa pipeline TypeScript từ Evidence Package đến các artifact phục vụ đánh giá LLM.
-
-Các nhóm chức năng chính:
-
-```text
-generation/
-canonicalization/
-contract_validation/
-claim_extraction/
-claim_finalization/
-validation/
-aggregation/
-selection/
-```
-
-TypeScript có thể chịu trách nhiệm:
-
-- xây dựng prompt từ Evidence Package;
-- gọi hoặc điều phối LLM provider;
-- lưu raw response và runtime metadata;
-- canonicalize output của nhiều model;
-- kiểm tra structured output;
-- tách narrative thành atomic claims;
-- chuẩn hóa claim;
-- đối chiếu claim với prediction, SHAP và IR;
-- tổng hợp metric;
-- tạo artifact cho bước lựa chọn cấu hình.
-
-Không phải mọi module khái niệm đều nhất thiết có producer active trong mọi phiên bản. Danh sách command từ dispatcher là nguồn chính xác để xác định stage nào có thể chạy.
-
----
-
-### `contracts/`
-
-Chứa schema và artifact contract giữa các stage.
-
-Contract xác định:
-
-- tên field;
-- kiểu dữ liệu;
-- required field;
-- version;
-- key;
-- invariant;
-- quan hệ giữa input và output.
-
-Các boundary chính:
-
-```text
-Python model output
-→ Explanation IR contract
-
-Explanation IR
-→ Evidence Package contract
-
-Evidence Package
-→ LLM generation contract
-
-Generation record
-→ Atomic claim contract
-
-Atomic claim
-→ Validation result contract
-```
-
-Python và TypeScript không import implementation của nhau. Hai bên chỉ giao tiếp bằng artifact tuân theo contract.
-
-Cách tách này giúp:
-
-- giảm coupling;
-- kiểm thử từng boundary độc lập;
-- thay implementation mà không phá toàn pipeline;
-- duy trì provenance rõ ràng;
-- tái sử dụng artifact mà không phụ thuộc runtime đã tạo ra nó.
-
----
-
-### `config/research/`
-
-Chứa cấu hình nghiên cứu được version hóa.
-
-Có thể bao gồm:
-
-- feature policy;
-- split policy;
-- XAI policy;
-- evidence policy;
-- prompt template;
-- output schema;
-- claim extraction policy;
-- claim finalization policy;
-- validation policy;
-- provider configuration;
-- selection criteria.
-
-Cấu hình ảnh hưởng đến kết quả nghiên cứu phải được lưu với version hoặc hash trong manifest.
-
-Secret không được lưu tại đây. API key và credential phải được cung cấp qua environment hoặc secret manager.
-
----
-
-### `tests/research/`
-
-Chứa regression test của active research pipeline.
-
-Test tập trung vào:
-
-- schema;
-- deterministic transform;
-- invariant;
-- key uniqueness;
-- source span;
-- provenance;
-- semantic signature;
-- claim ID;
-- replay;
-- idempotence;
-- compatibility giữa các stage.
-
-Regression test không thay thế full experimental validation, nhưng phải phát hiện những thay đổi làm sai contract hoặc phá tính tái lập.
-
----
-
-### `infra/aws-batch/`
-
-Chứa định nghĩa hạ tầng và runtime phục vụ batch generation.
-
-Có thể gồm:
-
-- Docker image;
-- container entrypoint;
-- AWS Batch job definition;
-- compute environment;
-- S3 input/output layout;
-- vLLM startup;
-- checkpoint và resume policy;
-- runtime manifest;
-- deployment documentation.
-
-Hạ tầng không được tự động triển khai chỉ vì chạy test hoặc build repository.
-
-Mọi thao tác có thể phát sinh chi phí phải được thực hiện có chủ đích.
-
----
-
-### `data/`
-
-Chứa dữ liệu, manifest và report của pipeline.
-
-Cấu trúc có thể bao gồm:
-
-```text
-data/raw/
-data/interim/
-data/processed/
-data/manifests/
-data/reports/
-```
-
-Các file lớn thường bị Git ignore và được lưu cục bộ hoặc trong object storage.
-
-Không nên xem đường dẫn file là danh tính artifact. Danh tính artifact phải dựa trên:
-
-- schema version;
-- SHA-256;
-- record count;
-- producer version;
-- source commit;
-- configuration hash;
-- creation timestamp.
-
----
-
-### `artifacts/`
-
-Chứa các artifact chính thức hoặc snapshot phục vụ tái lập thí nghiệm.
-
-Artifact có thể bao gồm:
-
-- model;
-- preprocessing state;
-- Explanation IR;
-- Evidence Package;
-- generation output;
-- canonical index;
-- atomic claims;
-- validation result;
-- aggregation result;
-- selection result.
-
-Artifact chính thức không được chỉnh sửa thủ công.
-
-Khi cần thay đổi, phải tạo artifact mới bằng producer phù hợp và ghi provenance mới.
-
----
-
-### `docs/`
-
-Chứa tài liệu mô tả:
-
-- kiến trúc;
-- artifact contract;
-- quy trình chạy;
-- quyết định thiết kế;
-- audit report;
-- kết quả thí nghiệm;
-- giới hạn của hệ thống.
-
-Root README chỉ mô tả cấu trúc ổn định của repository. Các số liệu và kết quả của từng lần chạy nên nằm trong manifest hoặc report riêng.
-
----
-
-### `legacy/`
-
-Chứa source lịch sử được giữ lại để tham khảo hoặc tái dựng quyết định cũ.
-
-Ví dụ:
-
-- pipeline explanation phiên bản trước;
-- batch runner cũ;
-- flow tích hợp cũ;
-- selection prototype;
-- web mock;
-- report generator cũ.
-
-Quy tắc bắt buộc:
-
-```text
-Active source không import từ legacy/
-Active CLI không dispatch vào legacy/
-Application không đọc trực tiếp artifact legacy/
-```
-
-`legacy/` không phải một phần của active import graph.
-
----
-
-## 3. Pipeline Machine Learning
-
-Pipeline Machine Learning thực hiện các bước:
-
-```text
-Home Credit data
-→ audit
-→ feature engineering
-→ matrix construction
-→ split
-→ preprocessing
-→ model training
-→ model evaluation
-→ SHAP/XAI
-```
-
-### Data audit
-
-Kiểm tra:
-
-- schema dữ liệu;
-- số lượng record;
-- target;
-- missing value;
-- duplicate;
-- kiểu dữ liệu;
-- phân phối bất thường.
-
-### Feature engineering
-
-Tạo đặc trưng từ dữ liệu application và các bảng liên quan.
-
-Mỗi feature cần có:
-
-- tên ổn định;
-- định nghĩa;
-- source;
-- transformation;
-- data type;
-- missing-value policy.
-
-### Model training
-
-Repository hỗ trợ khảo sát nhiều mô hình Machine Learning, ví dụ:
-
-- Logistic Regression;
-- Random Forest;
-- HistGradientBoostingClassifier.
-
-Model được lựa chọn dựa trên metric dự đoán và yêu cầu tích hợp XAI, không chỉ dựa trên một chỉ số đơn lẻ.
-
-### Explainable AI
-
-XAI xác định các đặc trưng ảnh hưởng đến prediction.
-
-Repository có thể khảo sát hoặc kết hợp:
-
-- KernelSHAP;
-- SmartSHAP;
-- feature filtering;
-- concept grouping;
-- evidence quality policy.
-
-Kết quả XAI chưa được gửi trực tiếp cho LLM mà được chuẩn hóa qua Explanation IR.
-
----
-
-## 4. Explanation IR
-
-**IR – Intermediate Representation** là lớp biểu diễn trung gian giữa Machine Learning/XAI và LLM.
-
-IR chuẩn hóa các thông tin như:
-
-- prediction label;
-- prediction probability;
-- decision threshold;
-- feature identifier;
-- feature value;
-- SHAP value;
-- impact direction;
-- importance;
-- semantic label;
-- concept group;
-- source metadata;
-- quality metadata.
-
-Mục đích của IR:
-
-1. Tách logic XAI khỏi prompt.
-2. Giúp nhiều LLM nhận cùng một cấu trúc dữ liệu.
-3. Tránh gửi trực tiếp tên feature kỹ thuật không có ngữ nghĩa.
-4. Hỗ trợ kiểm tra lại claim sau khi LLM sinh output.
-5. Duy trì provenance từ narrative về dữ liệu nguồn.
-
-IR phải là artifact có version, schema và manifest riêng.
-
----
-
-## 5. Evidence Package S0–S5
-
-Evidence Package là đầu vào chuẩn cho LLM generation.
-
-Các mức S0–S5 biểu diễn những chiến lược cung cấp bằng chứng khác nhau.
-
-| Mức | Mục đích |
-| --- | --- |
-| S0 | Baseline với rất ít hoặc không có feature evidence |
-| S1 | Feature-level evidence cơ bản |
-| S2 | Feature evidence có semantic enrichment |
-| S3 | Evidence được chọn lọc và rút gọn |
-| S4 | Evidence giàu thông tin hơn cho case khó |
-| S5 | Backend-controlled structure hoặc guidance đầy đủ hơn |
-
-Ý nghĩa chính xác của từng mức phải được xác định bởi evidence policy được version hóa, không hard-code trong application.
-
-Cùng một case có thể được chạy qua nhiều evidence level để đo ảnh hưởng của lượng và cấu trúc bằng chứng tới chất lượng lời giải thích.
-
----
-
-## 6. Canonical cohort và paired evaluation
-
-**Canonical cohort** là tập case đánh giá cố định được sử dụng chung giữa các model và evidence level.
-
-Mỗi vị trí đánh giá thường được xác định bởi key dạng:
-
-```text
-model
-× case
-× evidence level
-× repeat
-```
-
-Canonicalization có nhiệm vụ:
-
-- xác định đúng cohort;
-- hợp nhất output từ nhiều nguồn;
-- phát hiện missing;
-- phát hiện duplicate;
-- giữ lại generation không khả dụng;
-- chuẩn hóa metadata;
-- tạo một index chung cho các stage sau.
-
-Generation không khả dụng không được xóa âm thầm. Chúng phải được giữ lại với trạng thái và nguyên nhân để denominator của phép đánh giá không bị thay đổi.
-
-**Paired evaluation** nghĩa là cùng một case và evidence level được so sánh giữa các model trên điều kiện tương đương.
-
----
-
-## 7. LLM generation
-
-Repository có thể hỗ trợ nhiều kiểu runtime:
-
-- provider API;
-- local runtime;
-- vLLM;
-- AWS Batch;
-- containerized GPU job.
-
-Mỗi generation phải lưu đủ metadata để tái lập và audit, bao gồm:
-
-- model;
-- provider;
-- prompt version;
-- prompt hash;
-- schema version;
-- decoding configuration;
-- case ID;
-- evidence level;
-- attempt;
-- runtime status;
-- raw response hash;
-- parsed output;
-- error information.
-
-Một provider call thành công không đồng nghĩa với output hợp lệ. Runtime success, JSON parsing và schema validation là các trạng thái khác nhau.
-
----
-
-## 8. Contract validation
-
-Contract validation kiểm tra output của LLM có tuân theo structured-output contract hay không.
-
-Các kiểm tra có thể gồm:
-
-- JSON parse;
-- required field;
-- data type;
-- enum;
-- field dependency;
-- source reference;
-- feature identifier;
-- direction representation;
-- uncertainty field;
-- policy field.
-
-Contract validation chỉ xác nhận output đúng cấu trúc.
-
-Nó không khẳng định nội dung lời giải thích đúng với prediction hoặc SHAP.
-
----
-
-## 9. Atomic claim extraction
-
-Một narrative của LLM thường chứa nhiều phát biểu trong cùng một câu hoặc đoạn.
-
-Atomic claim extraction tách narrative thành các phát biểu nhỏ, mỗi phát biểu chỉ chứa một nội dung chính có thể kiểm chứng độc lập.
-
-Ví dụ:
-
-```text
-“Khách hàng có rủi ro cao vì EXT_SOURCE_3 thấp
-và tỷ lệ khoản vay trên giá trị tài sản cao.”
-```
-
-có thể được tách thành:
-
-```text
-Khách hàng được dự đoán có rủi ro cao.
-EXT_SOURCE_3 có giá trị thấp.
-EXT_SOURCE_3 làm tăng rủi ro.
-Tỷ lệ khoản vay trên giá trị tài sản cao.
-Tỷ lệ này làm tăng rủi ro.
-```
-
-Claim extraction phải giữ:
-
-- source section;
-- source text;
-- source span;
-- claim type;
-- subject;
-- predicate;
-- numeric value;
-- provenance;
-- semantic signature;
-- deterministic claim ID.
-
-Việc tách claim không được sửa nội dung hoặc tự tạo bằng chứng mới.
-
----
-
-## 10. Claim finalization
-
-Claim finalization là stage deterministic chuẩn hóa output của claim extraction trước khi validation.
-
-Stage này có thể thực hiện:
-
-- canonicalize field;
-- sửa provenance theo rule chung;
-- tách numeric fact bị gộp;
-- loại duplicate semantic;
-- đánh lại local index;
-- tạo deterministic claim ID;
-- kiểm tra source span;
-- kiểm tra count completeness;
-- ghi change log.
-
-Finalization không được:
-
-- gọi LLM để viết lại nội dung;
-- sửa claim nhằm làm kết quả đẹp hơn;
-- suy diễn bằng chứng không có trong source;
-- thay thế semantic validation.
-
-Mọi thay đổi phải có rule code và change record.
-
----
-
-## 11. Claim validation
-
-Claim validation đối chiếu từng atomic claim với nguồn dữ liệu phù hợp.
-
-Nguồn kiểm tra có thể gồm:
-
-- prediction;
-- probability;
-- threshold;
-- SHAP;
-- impact direction;
-- selected feature;
-- concept group;
-- Explanation IR;
-- Evidence Package;
-- policy.
-
-Kết quả validation có thể phân biệt:
-
-- supported;
-- contradicted;
-- unsupported;
-- not applicable;
-- policy-related.
-
-Ví dụ:
-
-```text
-Claim:
-“EXT_SOURCE_3 làm tăng rủi ro.”
-
-Source:
-IR cho biết EXT_SOURCE_3 làm giảm rủi ro.
-
-Result:
-contradicted
-```
-
-Claim validation là cơ sở để đo faithfulness, không phải JSON/schema compliance.
-
----
-
-## 12. Aggregation và metric
-
-Sau claim validation, kết quả có thể được tổng hợp theo:
-
-```text
-claim
-→ generation
-→ case
-→ evidence level
-→ model
-```
-
-Các nhóm metric có thể gồm:
-
-- claim support rate;
-- contradiction rate;
-- unsupported rate;
-- direction accuracy;
-- numeric accuracy;
-- evidence coverage;
-- causal overclaim rate;
-- policy compliance;
-- language quality;
-- latency;
-- token usage;
-- compute cost.
-
-Metric definition phải được version hóa và ghi rõ denominator.
-
-Không được âm thầm loại generation lỗi khỏi denominator nếu protocol không cho phép.
-
----
-
-## 13. Selection
-
-Selection sử dụng kết quả aggregation để lựa chọn:
-
-- model mặc định;
-- evidence level mặc định;
-- fallback configuration;
-- cấu hình cho case khó;
-- case đại diện cho demo;
-- trade-off giữa chất lượng, độ trễ và chi phí.
-
-Selection phải là một producer riêng, không được nhúng ngầm vào UI hoặc viết tay trong report.
-
-Một selection artifact nên ghi:
-
-- candidate set;
-- metric version;
-- constraints;
-- tie-breaking rule;
-- selected configuration;
-- fallback;
-- source artifact hashes.
-
----
-
-## 14. Giao diện chạy chính thức
-
-Mọi stage active được gọi từ repository root bằng một command family:
-
-```bash
-npm run research -- <stage> [arguments]
-```
-
-Xem danh sách command khả dụng:
-
-```bash
-npm run research -- --help
-```
-
-Ví dụ nhóm command:
-
-```text
-ml:data-audit
-ml:target-audit
-ml:features
-ml:matrix
-ml:split
-ml:preprocess
-ml:model-ready-audit
-ml:train
-ml:xai
-ml:xai-quality
-ml:ir
-ml:evidence
-ml:evidence-subset
-
-llm:generate
-llm:aggregate
-llm:filter-deepseek
-llm:canonicalize
-llm:contract
-llm:claims
-llm:claims-finalize
-```
-
-Danh sách thực tế từ dispatcher là nguồn chính xác hơn README.
-
-Repository không cung cấp `run-all` cho toàn pipeline vì:
-
-- một số stage có chi phí lớn;
-- một số stage gọi provider;
-- một số stage phụ thuộc GPU hoặc AWS;
-- output chính thức không được ghi đè ngoài ý muốn;
-- người chạy cần kiểm tra artifact sau từng boundary.
-
----
-
-## 15. Artifact và provenance
-
-Mỗi artifact quan trọng nên có manifest chứa:
-
-```text
-artifact type
-schema version
-producer
-producer version
-source commit
-configuration version
-input paths
-input SHA-256
-output path
-output SHA-256
-record count
-created_at
-runtime metadata
-```
-
-Đường dẫn trong manifest nên là project-relative.
-
-Absolute path có thể được lưu như metadata phụ, nhưng không được dùng làm danh tính artifact.
-
-Provenance cần hỗ trợ chuỗi truy ngược:
-
-```text
-Claim
-→ Generation
-→ Evidence Package
-→ Explanation IR
-→ SHAP record
-→ Model prediction
-→ Input case
+src/                       Next.js 16 Ops Portal (giao diện ResearchOps + BFF proxy)
+research/
+├── python/
+│   ├── data_audit/        Kiểm tra dữ liệu thô, schema, missing, anomaly
+│   ├── target_audit/      Kiểm tra target và leakage ban đầu
+│   ├── feature_engineering/ & feature_matrix/
+│   ├── data_split/ & preprocessing/
+│   ├── modeling/          Huấn luyện, đánh giá, model-ready audit
+│   ├── xai/               SHAP local explainer, model capabilities, XAI quality
+│   ├── explanation_ir/    Xây dựng Explanation IR từ prediction + SHAP
+│   ├── evidence_exposure/ Tạo Evidence Package S0–S5 và evaluation subset
+│   ├── datasets/          Adapter đa dataset (home_credit, freddie_sflld)
+│   ├── common_ml/ & common_xai/   Pipeline dùng chung cho multi-dataset
+│   ├── baseline_comparison/, data_mart/, decision_support/, diagnostics/
+│   ├── metric_engineering/, robustness/, statistical_analysis/, validator_sensitivity/
+│   ├── analytical_release/, report_release/, visualization_v2/, visualization_v3/
+│   ├── dashboard/         Dash/Plotly analytical dashboards (app.py, app_v3.py, v3/)
+│   └── researchops/       FastAPI control plane, gates, promotion, MLflow/Prefect adapters
+└── ts/
+    ├── cli.ts             Unified dispatcher cho 25 stage (13 ml:* + 12 llm:*)
+    ├── common/            Tiện ích dùng chung
+    ├── narrative/         Prompt builder, LLM runners, generation & aggregation
+    ├── canonicalization/  Lọc/chuẩn hóa cohort và index kết quả generation
+    ├── contract_validation/ Kiểm tra structured output contract
+    ├── claim_extraction/  Tách narrative thành atomic claims
+    ├── claim_finalization/ Chuẩn hóa claim deterministic (v2 / v3 semantic)
+    ├── claim_validation/  Kiểm chứng claim, calibration, release verify, testing harnesses
+    ├── replication/       Luồng replication cho Freddie Mac SFLLD 2024
+    └── selection/         Frozen policy & helper engine (chưa nối CLI)
+contracts/                 TypeScript & JSON contracts (kể cả contracts/llm-validation/)
+config/
+├── research/              Dataset profiles, replication, validation policies, prompts
+└── platform/              Stages/flows/gates/MLflow/Prefect specs & OpenAPI lock
+alembic/                   8 database migrations cho ResearchOps PostgreSQL
+prisma/                    Schema PostgreSQL legacy/app-level (hiện chưa được src/ import)
+infra/
+├── aws-batch/             Dockerfile, job definitions, telemetry cho batch GPU vLLM
+└── researchops/           Dockerfiles & bootstrap scripts cho FastAPI, MLflow, Prefect
+scripts/
+├── research/              Script tiện ích cho pipeline nghiên cứu
+├── multidataset/          Script audit/chuẩn bị/verify Freddie Mac & Home Credit
+└── researchops/           Script chạy local stack và acceptance tests
+data/                      Manifests, reports, freddie_sflld_2024/, raw/processed (.gitkeep)
+release/                   Release bundles & certification metadata (multidataset_dashboard_v3...)
+tests/                     Unit/regression/E2E tests (tests/research/python/, tests/research/ts/, tests/llmValidation/)
+docs/                      Kiến trúc, data flow, reports, patches
+artifacts/                 Placeholder thư mục artifact cục bộ (.gitkeep)
+docker-compose.yml         22 service definitions theo profiles
+prefect.yaml               15 manual-only Prefect deployments
 ```
 
 ---
 
-## 16. Tính tái lập
+## 3. Dữ liệu, ML & Explainable AI
 
-Các deterministic stage phải hỗ trợ:
+### Bộ dữ liệu
 
-- cùng input tạo cùng output;
-- deterministic ordering;
-- deterministic ID;
-- exact source span;
-- stable semantic signature;
-- idempotence;
-- manifest hash;
-- replay từ stored response khi phù hợp.
+| Dataset ID | Domain / Task | Entity ID | Target | Horizon |
+| --- | --- | --- | --- | --- |
+| `home_credit_default_risk` (`v1`) | `credit_risk` / binary classification | `SK_ID_CURR` | `TARGET` (`repayment_difficulty`) | — |
+| `freddie_sflld_2024` (`standard_vintage_2024_v1`) | `credit_risk` / binary classification | `loan_identifier` | `serious_delinquency_within_12m` | `12_months` |
 
-Stage sử dụng LLM không thể đảm bảo byte-identical generation trong mọi trường hợp, vì vậy phải lưu raw response và runtime metadata để các bước sau có thể replay mà không gọi lại provider.
+Cấu hình chi tiết nằm tại `config/research/datasets/`. Pipeline đa dataset dùng chung nằm trong `research/python/datasets/`, `common_ml/`, `common_xai/` và `scripts/multidataset/`.
 
----
+### Mô hình Machine Learning
 
-## 17. Quy tắc đối với artifact chính thức
+`research/python/modeling/training.py` hỗ trợ 3 mô hình trên 2 nhánh dữ liệu (`linear` và `tree`), có xử lý mất cân bằng lớp:
 
-Không chỉnh sửa thủ công artifact trong:
+| Model | Nhánh dữ liệu | Chiến lược class imbalance |
+| --- | --- | --- |
+| `LogisticRegression` | `linear` | `class_weight="balanced"` |
+| `RandomForestClassifier` | `tree` | `class_weight="balanced_subsample"` (`n_estimators=300`, `min_samples_leaf=20`) |
+| `HistGradientBoostingClassifier` | `tree` | `compute_sample_weight("balanced")` |
 
-```text
-data/manifests/
-data/reports/
-artifacts/
-```
+Thứ tự metric chọn mô hình (`modeling/config.py`): `average_precision` → `roc_auc` → `brier_score`.
 
-Không ghi đè artifact chính thức chỉ để thử code.
+### Explainable AI (SHAP)
 
-Regression output nên được ghi vào thư mục riêng, ví dụ:
+`research/python/xai/shap_explainer.py` và `model_capabilities.py` tính SHAP local values theo xác suất lớp dương (`positive_class=1`), kèm kiểm tra additivity:
 
-```text
-.refactor-validation/
-.tmp/
-data/reports/scratch/
-```
+- Ưu tiên **`TreeExplainer`** cho model dạng cây;
+- Fallback sang **`PermutationExplainer`** cho linear model hoặc khi `TreeExplainer` lỗi.
 
-Các thư mục này phải bị Git ignore.
+### Explanation IR & Evidence Packages (S0–S5)
 
-Khi tạo artifact mới:
+Kết quả prediction và SHAP được chuẩn hóa qua **Explanation IR** (`research/python/explanation_ir/`), sau đó đóng gói thành **6 mức bằng chứng** (`research/python/evidence_exposure/config.py`):
 
-1. Dùng output path mới.
-2. Ghi manifest.
-3. Tính SHA-256.
-4. Kiểm tra record count.
-5. Chạy regression test.
-6. Chỉ promote thành official artifact sau audit.
+| Mức | File output | Đặc điểm |
+| --- | --- | --- |
+| `S0` | `prediction_only.jsonl` | Chỉ thông tin dự đoán, không lộ feature evidence |
+| `S1` | `raw_shap_fixed_topk.jsonl` | Raw SHAP cố định top `k = 10` |
+| `S2` | `semantic_shap_fixed_topk.jsonl` | SHAP kèm semantic labels, cố định top `k = 10` |
+| `S3` | `adaptive_coverage_constraints.jsonl` | Adaptive theo coverage `0.60`, giới hạn `k = 3..10` |
+| `S4` | `adaptive_entropy_concept_quality.jsonl` | Adaptive theo entropy/concept quality, coverage `0.70`, `k = 5..20` |
+| `S5` | `backend_overguided.jsonl` | Gói bằng chứng có hướng dẫn cấu trúc đầy đủ hơn từ backend |
+
+Các trường rò rỉ nhãn/metadata nội bộ (`true_label`, `case_type`, `selection_stratum`, `prediction_outcome`, `row_index`, `SK_ID_CURR`, `customer_id`, ...) bị chặn qua `FORBIDDEN_PROMPT_KEYS`.
 
 ---
 
-## 18. Quy tắc an toàn và chi phí
+## 4. Pipeline LLM & Claim-level Evaluation (TypeScript)
 
-Không tự động chạy các tác vụ sau khi chỉ kiểm tra source:
+### Model registry (`research/ts/narrative/modelRegistry.ts`)
 
-- provider generation;
-- DeepSeek API;
-- Bedrock;
-- AWS Batch;
-- Qwen/Phi generation;
-- full claim extraction;
-- full claim validation;
-- model retraining;
-- selection;
-- infrastructure deployment.
+Runners hiện có: `templateRunner.ts`, `deepseekRunner.ts`, `vllmRunner.ts`.
 
-Secret phải được cung cấp qua environment.
+| Model ID | Provider / Runtime | Remote Model | Constraint mode | Trạng thái |
+| --- | --- | --- | --- | --- |
+| `template_baseline` | `template` | — | `none` | Bật (baseline deterministic) |
+| `deepseek_v4_flash` (alias: `deepseek_chat`) | `deepseek` / API | `deepseek-v4-flash` | `json_object` | Bật |
+| `qwen3_8b` | `huggingface` / vLLM | `Qwen/Qwen3-8B` | `json_schema` | Bật |
+| `gemma3_4b_it` | `huggingface` / vLLM | `google/gemma-3-4b-it` | `json_schema` | Bật |
+| `mistral_7b_instruct_v03` | `huggingface` / vLLM | `mistralai/Mistral-7B-Instruct-v0.3` | `json_schema` | Bật |
+| `phi4_mini_instruct` | `huggingface` / vLLM | `microsoft/Phi-4-mini-instruct` | `json_schema` | Bật |
+| `llama31_8b_instruct` | `huggingface` / vLLM | `meta-llama/Llama-3.1-8B-Instruct` | `json_schema` | Tắt mặc định (`ENABLE_LLAMA31_8B=true`) |
 
-Không commit:
+Cấu hình sinh batch GPU với vLLM trên AWS Batch nằm tại `infra/aws-batch/`.
 
-- API key;
-- AWS credential;
-- provider token;
-- raw secret;
-- local absolute path có thông tin nhạy cảm.
+### Canonicalization, Contract & Atomic Claims
+
+- `canonicalization/`: hợp nhất kết quả theo cohort chuẩn, phát hiện missing/duplicate và lọc bản ghi lỗi mà không làm lệch denominator.
+- `contract_validation/`: kiểm tra JSON/schema/enum/dependency (tách biệt với tính đúng nội dung).
+- `claim_extraction/`: tách narrative thành các atomic claim kèm source span, semantic signature và deterministic ID.
+- `claim_finalization/`: chuẩn hóa claim deterministic trước khi validate (có cả bản semantic v3 qua `llm:claims-finalize-v3`).
+
+### Claim Validation (`config/research/ts-validation/claim_validation_policy_v1.json`)
+
+Kiểm chứng 13 loại claim (`prediction`, `feature_presence`, `feature_direction`, `concept_presence`, `concept_direction`, `magnitude`, `ranking`, `numeric`, `causal`, `uncertainty`, `distributed_evidence`, `recommendation`, ...) chỉ dựa trên **canonical evidence package** (`hidden_IR_prohibited: true`).
+
+5 trạng thái đầu ra hợp lệ:
+
+- `SUPPORTED`
+- `CONTRADICTED`
+- `UNSUPPORTED`
+- `NOT_VERIFIABLE`
+- `NOT_APPLICABLE`
+
+> **Lưu ý:** `research/ts/selection/` hiện mới chứa frozen policy (`selection_policy_v1.json`) và helper engine; chưa có lệnh `llm:selection` trong CLI chính thức.
 
 ---
 
-## 19. Development workflow
+## 5. Analytical Dashboards (Dash / Plotly)
 
-### Cài dependency
+Đây là giao diện **hiển thị và phân tích kết quả nghiên cứu** (khác với Next.js Ops Portal):
+
+- **Thesis Dashboard v1:** `python3 -m research.python.dashboard.app` → mặc định `http://127.0.0.1:8050`
+- **Multi-dataset Dashboard v3:** `python3 -m research.python.dashboard.app_v3` → mặc định `http://127.0.0.1:8051`
+
+Dashboard v3 (`research/python/dashboard/v3/`) đọc dữ liệu tại `data/reports/llm_validation/multidataset_replication_v1/visualization_v3` qua release guard, gồm các trang `overview`, `effectiveness`, `mechanisms`, `decision`, `robustness`, `cases`, `methods` và chức năng export. Trạng thái bundle hiện tại trong `release/multidataset_dashboard_v3/dashboard_release_manifest.json` là `FINAL_CERTIFIED` (`llm-xai-multidataset-dashboard-v3`).
+
+---
+
+## 6. ResearchOps Platform & Next.js Ops Portal
+
+### ResearchOps Control Plane (`research/python/researchops/`)
+
+- **FastAPI API** (`control_plane/app.py`): 9 routers (`system`, `runs`, `artifacts`, `gates`, `approvals`, `releases`, `models`, `operations`, `mutations`), Swagger UI tại `/docs` khi bật `RESEARCHOPS_API_DOCS_ENABLED`.
+- **Prefect 3.7.8** (`prefect.yaml`): 15 deployment `manual-only` trên work pool `researchops-local-process` (`verification`, `cpu-heavy`, `release`, `provider-llm`).
+- **MLflow 3.14.0**: tracking server và model registry.
+- **Database & Storage**: PostgreSQL 16 (`llm_xai_ops`) quản lý bằng **Alembic** (`alembic/versions/0001..0008`), Redis 7.4 (Prefect messaging/docket) và MinIO (S3 artifact store).
+
+### Next.js Ops Portal (`src/`)
+
+- Chạy trên Next.js 16 / React 19 / Ant Design 6 / TanStack Query v5.
+- `/` redirect sang `/ops`. Các route chính: `/ops`, `/runs`, `/artifacts`, `/registry`, `/quality` (`gates`, `approvals`, `evaluations`), `/delivery` (`models`, `releases`), `/operations`, `/system`.
+- BFF proxy `src/app/api/researchops/[...path]/route.ts` forward tới FastAPI control plane (`RESEARCHOPS_FASTAPI_BASE_URL`), hỗ trợ cả thao tác đọc lẫn **11 mutation `POST`** (trigger/cancel/retry run, approve/reject, grant/revoke waiver, verify/reevaluate artifact, promote release/model).
+
+### Dịch vụ & cổng Docker Compose (`docker-compose.yml`)
+
+Gồm 22 service definitions chia theo profile:
+
+| Service | Profile | Cổng host | Ghi chú |
+| --- | --- | --- | --- |
+| `postgres` | *(mặc định)* | `5432` | DB `llm_xai` |
+| `chroma` | *(mặc định)* | `8000` | Vector DB (được giữ trong compose) |
+| `researchops-postgres` | `researchops-db`, `researchops-mlflow`, `researchops-mlflow-fresh`, `researchops-prefect` | `5433` | DB `llm_xai_ops`, `mlflow`, `prefect` |
+| `researchops-minio` | `researchops-storage`, `researchops-mlflow`, `researchops-mlflow-fresh`, `researchops-prefect` | `9000` (API), `9001` (Console) | Object storage |
+| `researchops-mlflow` | `researchops-mlflow` | `127.0.0.1:5000` | Kèm 3 container init/migrate |
+| `researchops-mlflow-fresh` | `researchops-mlflow-fresh` | `127.0.0.1:5001` | Fresh acceptance stack (+3 init/migrate) |
+| `researchops-prefect-server` | `researchops-prefect` | `127.0.0.1:4200` | Kèm `services`, `redis`, init/migrate/bootstrap/deploy |
+| `researchops-prefect-worker` | `researchops-prefect` | `127.0.0.1:9090` → `8080` | Worker webserver |
+| `researchops-api` | `researchops-prefect` | `127.0.0.1:8001` → `8000` | FastAPI control plane trong Docker |
+
+> **Lưu ý port FastAPI:** Khi chạy trực tiếp bằng `python3 -m research.python.researchops.control_plane`, FastAPI nghe ở `8000` (khớp `.env.researchops.example`). Khi chạy bằng Docker Compose (`researchops-api`), cổng host được map sang `8001` để tránh đụng `chroma` (`8000`) — cần đặt `RESEARCHOPS_FASTAPI_BASE_URL=http://127.0.0.1:8001`.
+
+---
+
+## 7. Cài đặt môi trường
+
+### Node.js / TypeScript
 
 ```bash
 npm ci
 ```
 
-Cài Python environment theo tài liệu trong `research/python/`.
+### Python
 
-### Kiểm tra command
+Cài file requirements tương ứng với phần cần chạy (nằm tại `research/python/`):
+
+```bash
+pip install -r research/python/requirements.txt                 # ML / SHAP / scientific core
+pip install -r research/python/requirements-researchops.txt     # ResearchOps, MLflow, Prefect, Alembic
+pip install -r research/python/requirements-control-plane.txt   # FastAPI control plane (extends researchops)
+pip install -r research/python/requirements-dashboard.txt       # Dash / Plotly / Playwright E2E
+```
+
+### Biến môi trường mẫu
+
+- `.env.example` — app & artifact paths
+- `.env.researchops.example` — BFF Next.js trỏ tới FastAPI & Dash v3 (`NEXT_PUBLIC_RESEARCH_DASHBOARD_URL=http://127.0.0.1:8051`)
+- `config/platform/*.env.example` — env riêng cho ResearchOps DB, MLflow, Prefect, API (các script `scripts/researchops/*_local.sh` đọc từ file `.env.researchops-*.local`)
+
+Không commit API key, credential AWS hoặc secret vào repository.
+
+---
+
+## 8. Giao diện chạy lệnh chính thức
+
+### Research pipeline CLI (`research/ts/cli.ts`)
+
+Xem danh sách trực tiếp từ dispatcher:
 
 ```bash
 npm run research -- --help
 ```
 
-### Typecheck
+25 stage active hiện có:
+
+| Nhóm | Stages |
+| --- | --- |
+| **Python ML / XAI (`ml:*` — 13)** | `ml:data-audit`, `ml:target-audit`, `ml:features`, `ml:matrix`, `ml:split`, `ml:preprocess`, `ml:model-ready-audit`, `ml:train`, `ml:xai`, `ml:xai-quality`, `ml:ir`, `ml:evidence`, `ml:evidence-subset` |
+| **TypeScript LLM / Claims (`llm:*` — 12)** | `llm:generate`, `llm:aggregate`, `llm:filter-deepseek`, `llm:canonicalize`, `llm:contract`, `llm:claims`, `llm:claims-finalize`, `llm:claims-finalize-v3`, `llm:validate`, `llm:prepare-validation-calibration`, `llm:evaluate-validation-calibration`, `llm:verify-validation-release` |
+
+Repository **cố ý không có lệnh `run-all`** để tránh chạy nhầm stage tốn chi phí hoặc ghi đè artifact chính thức.
+
+### Kiểm tra contract & stage registry
 
 ```bash
-npx tsc -p tsconfig.research.json --noEmit
+python3 -m research.python.researchops.contracts validate
+python3 -m research.python.researchops.stage_registry validate
 ```
 
-### Chạy regression test
+### Web Portal & Dashboards
 
 ```bash
-npx tsx --test tests/research/ts/<test-file>.test.ts
+npm run dev                                  # Next.js Ops Portal
+npm run build                                # Production build
+python3 -m research.python.dashboard.app     # Dash v1 (127.0.0.1:8050)
+python3 -m research.python.dashboard.app_v3  # Dash v3 (127.0.0.1:8051)
 ```
 
-### Nguyên tắc khi thay đổi pipeline
+### Local ResearchOps stack
 
-Mọi thay đổi tại một boundary cần xem xét:
+```bash
+./scripts/researchops/mlflow_local.sh up
+./scripts/researchops/prefect_local.sh up
+./scripts/researchops/control_plane_local.sh start
+```
 
-1. Contract có thay đổi không?
-2. Schema version có cần tăng không?
-3. Artifact cũ còn tương thích không?
-4. ID hoặc key có thay đổi không?
-5. Manifest có ghi đúng producer version không?
-6. Test có bao phủ invariant mới không?
-7. Output có còn deterministic không?
-8. UI có cần adapter mới không?
+### Typecheck, kiểm thử & quality gates
+
+```bash
+npm run typecheck:research
+npm run test:research:ts
+npm run coverage:claim-validation
+npm run mutation:claim-validation
+npm run regression:claim-validation
+npm run determinism:claim-validation
+npm run lint
+pytest                                       # testpaths: tests/research/python (pyproject.toml)
+```
 
 ---
 
-## 20. Source of truth
+## 9. Source of truth & tái lập
 
-Không sử dụng README để xác định kết quả mới nhất của thí nghiệm.
-
-Nguồn chính xác theo thứ tự:
+Không dùng README để lấy con số kết quả mới nhất của thí nghiệm. Thứ tự nguồn chính xác:
 
 ```text
-Artifact manifest
-→ versioned report
-→ active CLI
-→ module README
-→ root README
+Artifact manifest (data/manifests/, release/)
+  → Versioned report (data/reports/)
+  → Active CLI & config (research/ts/cli.ts, config/research/, config/platform/)
+  → Module README
+  → Root README
 ```
 
-Root README mô tả kiến trúc và nguyên tắc chung.
-
-Các con số như:
-
-- số record;
-- số generation;
-- số claim;
-- pass/fail;
-- metric;
-- model được chọn;
-
-phải được đọc từ manifest hoặc report tương ứng với từng lần chạy.
+Khi phát triển hoặc chạy regression, ghi output tạm vào `.tmp/`, `.refactor-validation/` hoặc thư mục scratch bị Git ignore thay vì ghi đè `data/manifests/`, `data/reports/` hay `release/`.
 
 ---
 
-## 21. Legacy boundary
+## 10. Ghi chú hiện trạng kỹ thuật
 
-`legacy/` được giữ để:
-
-- tham khảo quyết định cũ;
-- tái dựng lịch sử;
-- so sánh implementation;
-- hỗ trợ migration khi cần.
-
-Source trong `legacy/` không được xem là active chỉ vì vẫn còn trong repository.
-
-Một module chỉ thuộc active pipeline khi:
-
-1. được import từ active source;
-2. được dispatcher expose;
-3. có contract hiện hành;
-4. có regression test;
-5. có producer hoặc documentation rõ ràng.
-
----
-
-## 22. Mục tiêu kiến trúc
-
-Thiết kế của LLM-XAI Next hướng tới một pipeline có thể trả lời đầy đủ các câu hỏi:
-
-```text
-Dữ liệu nào đã tạo prediction này?
-Model và cấu hình nào đã được sử dụng?
-SHAP evidence nào được đưa cho LLM?
-LLM đã nhận evidence level nào?
-Lời giải thích đã sinh ra những claim nào?
-Claim nào được dữ liệu hỗ trợ?
-Claim nào mâu thuẫn hoặc không có căn cứ?
-Metric nào dẫn đến lựa chọn cấu hình cuối?
-UI đang hiển thị artifact phiên bản nào?
-```
-
-Mục tiêu cuối cùng không chỉ là tạo ra một lời giải thích dễ đọc, mà là tạo ra lời giải thích:
-
-- có nguồn gốc rõ ràng;
-- có thể kiểm chứng;
-- có thể tái lập;
-- có thể so sánh;
-- có thể audit;
-- phù hợp để tích hợp vào ứng dụng thực tế.
+- **`artifacts/`**, **`data/raw/`**, **`data/processed/`**, **`data/rag-docs/`** trong Git chỉ chứa `.gitkeep` (dữ liệu lớn và model binary không commit vào repo).
+- **`research/ts/selection/`** chưa được nối vào `cli.ts`.
+- Một số dependency/schema còn giữ lại từ kiến trúc trước nhưng chưa được import bởi active source (`@aws-sdk/client-bedrock-runtime`, `axios`, `recharts`, `@prisma/client`, `pg`, `chroma`, `xgboost`, `lightgbm`, `lime`, `dice-ml`).
+- Chưa có `research/python/README.md`; tài liệu chi tiết từng phần nằm trong `docs/` và README của các submodule.
